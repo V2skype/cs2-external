@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -24,8 +26,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VIRTUAL_KEY, VK_END, VK_INSERT, VK_LBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClientRect, GetCursorPos, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, MessageBoxW, MB_ICONERROR,
+    EnumWindows, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, MessageBoxW, MB_ICONERROR,
 };
 
 use game::{Player, ProcessLink, ReadOptions, Snapshot};
@@ -98,6 +100,20 @@ fn client_rect_screen(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
             return None;
         }
         Some((origin.x, origin.y, w, h))
+    }
+}
+
+// True while the foreground window belongs to the game process: the overlay is
+// only shown over CS2 itself and hides when the user alt-tabs to anything else.
+fn game_in_foreground(pid: u32) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0 == 0 {
+            return false;
+        }
+        let mut fg_pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        fg_pid == pid
     }
 }
 
@@ -184,6 +200,12 @@ fn preview_snapshot() -> Snapshot {
 fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // 1 ms timer resolution so the reader/frame pacing sleeps are not
+        // rounded up to the default ~15.6 ms system tick.
+        let _ = timeBeginPeriod(1);
+        // Render thread slightly above normal so a 240 Hz wake-up is not
+        // delayed by background work; the reader thread stays below normal.
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
 
     let preview = std::env::var_os("CS2_ESP_PREVIEW").is_some();
@@ -270,7 +292,10 @@ fn main() {
             }
             if let Some(h) = game_hwnd {
                 let iconic = unsafe { IsIconic(h).as_bool() };
-                if !iconic {
+                // Only draw while CS2 owns the foreground: alt-tabbed to the
+                // desktop or another app, the overlay hides so it never shows
+                // over, or blocks clicks on, anything outside the game.
+                if !iconic && game_in_foreground(pid) {
                     if let Some((x, y, w, hh)) = client_rect_screen(h) {
                         overlay.set_rect(x, y, w, hh);
                         show_overlay = true;
@@ -301,9 +326,23 @@ fn main() {
         } else {
             mouse_prev_down = false;
         }
-        // Only the menu panel captures the mouse; the rest of the overlay stays
-        // click-through so clicks in the game are never swallowed.
-        overlay.set_click_through(!(menu.open && show_overlay && menu.contains(mouse.pos)));
+        // The overlay itself is permanently click-through. The open menu panel
+        // gets a small separate window over it that absorbs clicks, so clicks
+        // inside the menu never fire the weapon and clicks anywhere else pass
+        // straight to the game.
+        if menu.open && show_overlay {
+            let (ox, oy) = overlay.origin();
+            let (mx, my, mw, mh) = menu.bounds();
+            overlay.set_menu_capture(
+                true,
+                ox + mx.floor() as i32,
+                oy + my.floor() as i32,
+                mw.ceil() as i32,
+                mh.ceil() as i32,
+            );
+        } else {
+            overlay.set_menu_capture(false, 0, 0, 0, 0);
+        }
 
         if show_overlay && overlay.begin_frame() {
             let guard = if preview { None } else { Some(shared.lock().unwrap()) };
@@ -352,7 +391,7 @@ fn main() {
             next_frame += frame;
             let now = Instant::now();
             if next_frame > now {
-                std::thread::sleep(next_frame - now);
+                game::wait_until(next_frame);
             } else if now - next_frame > Duration::from_millis(100) {
                 next_frame = now;
             }
@@ -363,4 +402,7 @@ fn main() {
     stop.store(true, Ordering::Relaxed);
     let _ = reader.join();
     drop(overlay);
+    unsafe {
+        let _ = timeEndPeriod(1);
+    }
 }

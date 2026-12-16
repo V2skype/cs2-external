@@ -27,7 +27,7 @@ startup from `C:\Windows\Fonts\segoeui.ttf` (fallbacks: arial, tahoma, consola).
 
 | Key / control | Action |
 | --- | --- |
-| `Insert` | show / hide the menu. Overlay is click-through except over the menu panel. |
+| `Insert` | show / hide the menu (starts hidden; the overlay is always click-through). |
 | `End` | save settings and exit |
 | Menu "Save & exit" | save settings and exit |
 | Menu "Reset defaults" | reset all settings to defaults |
@@ -71,18 +71,23 @@ Settings are stored in `cs2-esp.ini` next to the exe and loaded on start.
   ~350-450 syscalls per snapshot to roughly 4-6 per visible player, so the
   reader stops contending with CS2 when its frame time spikes (smokes, heavy
   scenes).
-- **Priority**: the render thread stays at Normal priority so its V-Sync wake-up
+- **Priority**: the render thread runs at Above Normal so its V-Sync wake-up
   is never delayed past a refresh (a missed vblank at 240 Hz is a visible
-  hitch); only the reader thread runs at Below Normal, so the heavy memory
-  reading never takes CPU time away from the game.
+  hitch); the reader thread runs at Below Normal, so the heavy memory reading
+  never takes CPU time away from the game. Reader frame waits spin for at most
+  ~120 us (previously ~450 us), so the reader stops burning a core.
 - **Frame pacing**: `Present(1, 0)` (V-Sync) blocks for the display refresh, or
   a sleep-paced cap (60/120/144/240). The game window handle is cached and
   `EnumWindows` only runs when the cached handle is gone or every 1.5 s.
 - **Rendering**: one dynamic vertex buffer, one `Draw` call per frame, one R8
   glyph atlas texture, no ImGui.
-- **Input**: only the menu panel captures the mouse while the menu is open;
-  the rest of the overlay stays click-through, so clicks in the game are never
-  swallowed.
+- **Input**: the overlay window is created `WS_EX_LAYERED | WS_EX_TRANSPARENT`
+  and never changes its style, so Windows excludes it from hit-testing for every
+  process and the game always receives clicks. While the menu is open, a
+  separate small layered window (the menu blocker) sits over the panel only,
+  absorbs menu clicks, and never activates; closing the menu hides it. The
+  overlay and blocker are hidden whenever CS2 is not the foreground window, so
+  nothing can be clicked or covered outside the game.
 
 ## Offsets
 
@@ -168,9 +173,10 @@ and every ESP style before starting the game. No memory is read in this mode.
 - Distance uses 1 game unit ~ 1 inch (`0.0254 m`) and is approximate.
 - Box top uses head bone + 6 units when the skeleton is available, otherwise
   feet + 72 units.
-- On open the menu is not click-through over its panel so its controls work;
-  everywhere else the overlay stays click-through. Drag the title bar to move it
-  or close it with `Insert`.
+- The menu is closed at start. Press `Insert` to open it: while open, the panel
+  area captures the mouse so its controls work and clicks do not reach the game;
+  the rest of the overlay remains click-through, and closing the menu makes the
+  whole overlay click-through again. Drag the title bar to move the panel.
 
 ## Checks to run first
 

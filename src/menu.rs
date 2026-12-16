@@ -25,7 +25,7 @@ pub struct Menu {
 impl Menu {
     pub fn new() -> Menu {
         Menu {
-            open: true,
+            open: false,
             pos: Vec2::new(32.0, 32.0),
             dragging: false,
             grab: Vec2::default(),
@@ -35,12 +35,9 @@ impl Menu {
         }
     }
 
-    // True when the cursor is over the menu panel (with a small margin).
-    pub fn contains(&self, p: Vec2) -> bool {
-        p.x >= self.pos.x - 4.0
-            && p.x <= self.pos.x + PANEL_W + 4.0
-            && p.y >= self.pos.y - 4.0
-            && p.y <= self.pos.y + PANEL_H + 4.0
+    // Screen-relative panel rectangle (x, y, w, h) inside the overlay.
+    pub fn bounds(&self) -> (f32, f32, f32, f32) {
+        (self.pos.x, self.pos.y, PANEL_W, PANEL_H)
     }
 
     pub fn draw(&mut self, ov: &mut Overlay, s: &mut Settings, mouse: &Mouse, status: &str) {

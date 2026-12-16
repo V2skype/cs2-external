@@ -1,8 +1,7 @@
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::core::{s, w, ComInterface, PCSTR};
+use windows::core::{s, w, ComInterface, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
@@ -24,6 +23,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
+use windows::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH, HBRUSH};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_B8G8R8A8_UNORM,
     DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -36,22 +36,25 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
-    PeekMessageW, PostQuitMessage, RegisterClassExW, SetLayeredWindowAttributes, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, UnregisterClassW, GWL_EXSTYLE, HWND_TOPMOST,
-    LWA_COLORKEY, MSG, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WNDCLASSEXW, WM_DESTROY, WM_ERASEBKGND, WS_EX_LAYERED,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-    HTCLIENT, HTTRANSPARENT, MA_NOACTIVATE, WM_MOUSEACTIVATE, WM_NCHITTEST, WS_EX_NOACTIVATE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
+    PostQuitMessage, RegisterClassExW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
+    TranslateMessage, UnregisterClassW, HWND_TOPMOST, LWA_COLORKEY, MSG, PM_REMOVE, SWP_NOACTIVATE,
+    SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WNDCLASSEXW,
+    WM_DESTROY, WM_ERASEBKGND, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, HTCLIENT, HTTRANSPARENT, LWA_ALPHA, MA_NOACTIVATE,
+    WM_MOUSEACTIVATE, WM_NCHITTEST, WS_EX_NOACTIVATE,
 };
 
-// Read by the window procedure on WM_NCHITTEST. WS_EX_TRANSPARENT alone does
-// not make a top-level non-layered window (DirectComposition path) hit-test
-// transparent, so the overlay would swallow every click on the game unless
-// WM_NCHITTEST answers HTTRANSPARENT.
-static CLICK_THROUGH: AtomicBool = AtomicBool::new(true);
-
+// The overlay window is created WS_EX_LAYERED | WS_EX_TRANSPARENT and keeps
+// that style for its whole life: the system excludes it from hit-testing for
+// every process, so clicks always reach the game. Toggling WS_EX_TRANSPARENT
+// at runtime on a layered DirectComposition window does not reliably update
+// hit-testing, so the style is never touched after creation.
+//
+// Clicks on the open menu are captured by a separate small layered window
+// (the "menu blocker") placed over the panel; it exists only while the menu
+// is visible and never activates.
+const MENU_BLOCK_CLASS: PCWSTR = w!("Cs2EspMenuBlockRs");
 use crate::font::{self, FontAtlas, FIRST_CHAR};
 use crate::math::Vec2;
 
@@ -522,20 +525,18 @@ pub struct Overlay {
     vertices: Vec<Vertex>,
     font: FontAtlas,
     white_uv: (f32, f32),
-    click_through: bool,
     visible: bool,
+    // Small layered window shown only over the open menu panel to absorb
+    // clicks meant for the menu instead of letting them fire the weapon.
+    block_hwnd: HWND,
+    block_rect: (i32, i32, i32, i32),
+    block_visible: bool,
     pub gpu_error: Option<String>,
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
-        WM_NCHITTEST => {
-            if CLICK_THROUGH.load(Ordering::Relaxed) {
-                LRESULT(HTTRANSPARENT as isize)
-            } else {
-                LRESULT(HTCLIENT as isize)
-            }
-        }
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         // Never take foreground activation away from the game.
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),
@@ -543,6 +544,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             PostQuitMessage(0);
             LRESULT(0)
         }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// Window procedure for the menu blocker: a normal hit-testable client so it
+// receives the clicks over the panel (our menu reads button state globally via
+// GetAsyncKeyState, so the window only has to stop those clicks reaching the
+// game). It must not activate or close the app.
+unsafe extern "system" fn blocker_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_DESTROY => LRESULT(0),
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
@@ -587,6 +601,15 @@ impl Overlay {
                 ..Default::default()
             };
             RegisterClassExW(&wc);
+            let block_wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(blocker_proc),
+                hInstance: instance,
+                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                lpszClassName: MENU_BLOCK_CLASS,
+                ..Default::default()
+            };
+            RegisterClassExW(&block_wc);
             instance
         };
 
@@ -595,21 +618,38 @@ impl Overlay {
         // CS2_ESP_LAYERED=1 forces the color-key fallback (for testing).
         let force_layered = std::env::var_os("CS2_ESP_LAYERED").is_some();
         let mut comp_err = "forced by CS2_ESP_LAYERED".to_string();
-        CLICK_THROUGH.store(true, Ordering::Relaxed);
         if !force_layered {
+            // WS_EX_LAYERED | WS_EX_TRANSPARENT makes the window skip
+            // hit-testing for every process (WS_EX_TRANSPARENT alone does not
+            // for a non-layered top-level window); WS_EX_NOREDIRECTIONBITMAP
+            // keeps DWM from allocating a redirection surface, so the layered
+            // style costs nothing visually while DirectComposition presents.
             let hwnd = create_overlay_window(
                 instance,
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
-                    | WS_EX_NOREDIRECTIONBITMAP,
+                    | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED,
             )?;
-            match Gfx::new(PresentMode::Composition, hwnd, 800, 600, &font) {
-                Ok(g) => {
-                    return Ok(Overlay::assemble(hwnd, instance, font, g, PresentMode::Composition));
+            // A layered window without attributes set is never composed;
+            // DirectComposition supplies the pixels and this alpha is never
+            // applied to them.
+            let layered_ok = unsafe {
+                SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA).is_ok()
+            };
+            if !layered_ok {
+                comp_err = "SetLayeredWindowAttributes(LWA_ALPHA) failed".to_string();
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
                 }
-                Err(e) => {
-                    comp_err = e;
-                    unsafe {
-                        let _ = DestroyWindow(hwnd);
+            } else {
+                match Gfx::new(PresentMode::Composition, hwnd, 800, 600, &font) {
+                    Ok(g) => {
+                        return Ok(Overlay::assemble(hwnd, instance, font, g, PresentMode::Composition));
+                    }
+                    Err(e) => {
+                        comp_err = e;
+                        unsafe {
+                            let _ = DestroyWindow(hwnd);
+                        }
                     }
                 }
             }
@@ -643,6 +683,28 @@ impl Overlay {
     }
 
     fn assemble(hwnd: HWND, instance: HINSTANCE, font: FontAtlas, gfx: Gfx, mode: PresentMode) -> Overlay {
+        let block_hwnd = unsafe {
+            let h = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                MENU_BLOCK_CLASS,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                HWND(0),
+                None,
+                instance,
+                None,
+            );
+            // Alpha 1/255: invisible over the drawn panel, but non-zero so
+            // the window is hit-testable. Alpha 0 would be click-through.
+            if h.0 != 0 {
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), 1, LWA_ALPHA);
+            }
+            h
+        };
         Overlay {
             hwnd,
             instance,
@@ -654,9 +716,49 @@ impl Overlay {
             vertices: Vec::with_capacity(4096),
             white_uv: (0.5 / font.width as f32, 0.5 / font.height as f32),
             font,
-            click_through: true,
             visible: false,
+            block_hwnd,
+            block_rect: (0, 0, 0, 0),
+            block_visible: false,
             gpu_error: None,
+        }
+    }
+
+    // Screen-pixel position of the overlay window's top-left corner.
+    pub fn origin(&self) -> (i32, i32) {
+        self.pos
+    }
+
+    // Shows/hides the click-absorbing window over the menu panel (screen pixels).
+    pub fn set_menu_capture(&mut self, active: bool, x: i32, y: i32, w: i32, h: i32) {
+        if self.block_hwnd.0 == 0 {
+            return;
+        }
+        if !active || !self.visible {
+            if self.block_visible {
+                unsafe {
+                    let _ = ShowWindow(self.block_hwnd, SW_HIDE);
+                }
+                self.block_visible = false;
+            }
+            return;
+        }
+        let rect = (x, y, w.max(1), h.max(1));
+        if self.block_visible && self.block_rect == rect {
+            return;
+        }
+        self.block_rect = rect;
+        self.block_visible = true;
+        unsafe {
+            let _ = SetWindowPos(
+                self.block_hwnd,
+                HWND_TOPMOST,
+                rect.0,
+                rect.1,
+                rect.2,
+                rect.3,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            );
         }
     }
 
@@ -752,41 +854,15 @@ impl Overlay {
             return;
         }
         self.visible = visible;
-        if !visible {
-            // A hidden overlay must never leave the window in a click-capturing state.
-            CLICK_THROUGH.store(true, Ordering::Relaxed);
+        if !visible && self.block_visible {
+            // A hidden overlay must never leave the menu blocker on screen.
+            unsafe {
+                let _ = ShowWindow(self.block_hwnd, SW_HIDE);
+            }
+            self.block_visible = false;
         }
         unsafe {
             let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
-        }
-    }
-
-    pub fn set_click_through(&mut self, click_through: bool) {
-        if click_through == self.click_through {
-            return;
-        }
-        self.click_through = click_through;
-        CLICK_THROUGH.store(click_through, Ordering::Relaxed);
-        unsafe {
-            let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
-            let new_style = if click_through {
-                style | WS_EX_TRANSPARENT.0 as isize
-            } else {
-                style & !(WS_EX_TRANSPARENT.0 as isize)
-            };
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, new_style);
-            // Some drivers cache hit-testing on the window; re-assert frame
-            // styles so the new WS_EX_TRANSPARENT state takes effect.
-            let _ = SetWindowPos(
-                self.hwnd,
-                HWND(0),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER
-                    | SWP_FRAMECHANGED,
-            );
         }
     }
 
@@ -1049,10 +1125,13 @@ impl Overlay {
 
 impl Drop for Overlay {
     fn drop(&mut self) {
-        CLICK_THROUGH.store(true, Ordering::Relaxed);
         self.gfx = None;
         unsafe {
+            if self.block_hwnd.0 != 0 {
+                let _ = DestroyWindow(self.block_hwnd);
+            }
             let _ = DestroyWindow(self.hwnd);
+            let _ = UnregisterClassW(MENU_BLOCK_CLASS, self.instance);
             let _ = UnregisterClassW(w!("Cs2EspOverlayRs"), self.instance);
         }
     }

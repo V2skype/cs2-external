@@ -112,6 +112,24 @@ impl ReadOptions {
     }
 }
 
+// Hybrid wait: sleep while far from the deadline, spin only the last few
+// hundred microseconds. Works together with the process's 1 ms timer period
+// so a 240 Hz loop is not rounded to the ~15.6 ms system tick.
+pub fn wait_until(deadline: Instant) {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline - now;
+        if remaining > Duration::from_micros(180) {
+            thread::sleep(remaining - Duration::from_micros(120));
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
 // Spawns the memory reader. Reads game state at read_hz on its own thread and
 // publishes a snapshot; the render thread never blocks on game reads except
 // for the single view-matrix read per frame.
@@ -124,6 +142,7 @@ pub fn spawn_reader(
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         unsafe {
+            // Below normal: memory reads must never compete with the game.
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
         let mut process: Option<Arc<Process>> = None;
@@ -178,10 +197,7 @@ pub fn spawn_reader(
 
             let hz = read_hz.load(Ordering::Relaxed).clamp(10, 500);
             let frame = Duration::from_secs_f32(1.0 / hz as f32);
-            let elapsed = started.elapsed();
-            if elapsed < frame {
-                thread::sleep(frame - elapsed);
-            }
+            wait_until(started + frame);
         }
     })
 }
