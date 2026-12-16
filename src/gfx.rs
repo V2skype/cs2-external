@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::{s, w, ComInterface, PCSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, WPARAM};
@@ -38,10 +39,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
     PeekMessageW, PostQuitMessage, RegisterClassExW, SetLayeredWindowAttributes, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, TranslateMessage, UnregisterClassW, GWL_EXSTYLE, HWND_TOPMOST,
-    LWA_COLORKEY, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    LWA_COLORKEY, MSG, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
     SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WNDCLASSEXW, WM_DESTROY, WM_ERASEBKGND, WS_EX_LAYERED,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    HTCLIENT, HTTRANSPARENT, MA_NOACTIVATE, WM_MOUSEACTIVATE, WM_NCHITTEST, WS_EX_NOACTIVATE,
 };
+
+// Read by the window procedure on WM_NCHITTEST. WS_EX_TRANSPARENT alone does
+// not make a top-level non-layered window (DirectComposition path) hit-test
+// transparent, so the overlay would swallow every click on the game unless
+// WM_NCHITTEST answers HTTRANSPARENT.
+static CLICK_THROUGH: AtomicBool = AtomicBool::new(true);
 
 use crate::font::{self, FontAtlas, FIRST_CHAR};
 use crate::math::Vec2;
@@ -520,6 +529,15 @@ pub struct Overlay {
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_NCHITTEST => {
+            if CLICK_THROUGH.load(Ordering::Relaxed) {
+                LRESULT(HTTRANSPARENT as isize)
+            } else {
+                LRESULT(HTCLIENT as isize)
+            }
+        }
+        // Never take foreground activation away from the game.
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),
         WM_DESTROY => {
             PostQuitMessage(0);
@@ -577,10 +595,12 @@ impl Overlay {
         // CS2_ESP_LAYERED=1 forces the color-key fallback (for testing).
         let force_layered = std::env::var_os("CS2_ESP_LAYERED").is_some();
         let mut comp_err = "forced by CS2_ESP_LAYERED".to_string();
+        CLICK_THROUGH.store(true, Ordering::Relaxed);
         if !force_layered {
             let hwnd = create_overlay_window(
                 instance,
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
+                    | WS_EX_NOREDIRECTIONBITMAP,
             )?;
             match Gfx::new(PresentMode::Composition, hwnd, 800, 600, &font) {
                 Ok(g) => {
@@ -599,7 +619,7 @@ impl Overlay {
         // created with WS_EX_LAYERED (no redirection-bitmap suppression).
         let hwnd = create_overlay_window(
             instance,
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_LAYERED,
         )?;
         if let Err(e) = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(KEY_COLORREF), 0, LWA_COLORKEY) } {
             unsafe {
@@ -732,6 +752,10 @@ impl Overlay {
             return;
         }
         self.visible = visible;
+        if !visible {
+            // A hidden overlay must never leave the window in a click-capturing state.
+            CLICK_THROUGH.store(true, Ordering::Relaxed);
+        }
         unsafe {
             let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
         }
@@ -742,6 +766,7 @@ impl Overlay {
             return;
         }
         self.click_through = click_through;
+        CLICK_THROUGH.store(click_through, Ordering::Relaxed);
         unsafe {
             let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
             let new_style = if click_through {
@@ -750,6 +775,18 @@ impl Overlay {
                 style & !(WS_EX_TRANSPARENT.0 as isize)
             };
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, new_style);
+            // Some drivers cache hit-testing on the window; re-assert frame
+            // styles so the new WS_EX_TRANSPARENT state takes effect.
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND(0),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER
+                    | SWP_FRAMECHANGED,
+            );
         }
     }
 
@@ -1012,6 +1049,7 @@ impl Overlay {
 
 impl Drop for Overlay {
     fn drop(&mut self) {
+        CLICK_THROUGH.store(true, Ordering::Relaxed);
         self.gfx = None;
         unsafe {
             let _ = DestroyWindow(self.hwnd);
